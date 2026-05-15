@@ -1,5 +1,5 @@
 // db/operations.ts
-import { desc, eq, inArray, isNull } from 'drizzle-orm';
+import { desc, eq, inArray, isNull, like } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import * as Crypto from 'expo-crypto';
 import * as SQLite from 'expo-sqlite';
@@ -150,7 +150,14 @@ export const getAllFolders = async () => {
   return await db.select().from(folders).orderBy(folders.name);
 };
 
-
+export const searchVault = async (query: string) => {
+  const searchTerm = `%${query}%`; // The % symbols act as wildcards for partial matches
+  
+  const matchedFolders = await db.select().from(folders).where(like(folders.name, searchTerm)).orderBy(desc(folders.createdAt));
+  const matchedFiles = await db.select().from(files).where(like(files.name, searchTerm)).orderBy(desc(files.createdAt));
+  
+  return { folders: matchedFolders, files: matchedFiles };
+};
 
 export const initializeDatabase = async () => {
   try {

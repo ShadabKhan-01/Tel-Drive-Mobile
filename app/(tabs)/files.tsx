@@ -1,24 +1,36 @@
 // app/(tabs)/files.tsx
 import * as DocumentPicker from "expo-document-picker";
+import { File, Paths } from "expo-file-system";
 import * as Haptics from "expo-haptics";
+import { Image } from "expo-image";
+import * as MediaLibrary from "expo-media-library";
+import { router, useFocusEffect } from "expo-router";
+import * as SecureStore from "expo-secure-store";
+import * as Sharing from "expo-sharing";
+import { useVideoPlayer, VideoView } from "expo-video";
 import {
   CheckCircle2,
   ChevronLeft,
   Circle,
+  Download,
   Edit3,
   EllipsisVertical,
   FileText,
   Folder,
   FolderOutput,
   FolderPlus,
+  Lock,
   Move,
+  Search,
+  Share2,
   Trash2,
   UploadCloud,
   X,
 } from "lucide-react-native";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  BackHandler,
   FlatList,
   Modal,
   Text,
@@ -36,8 +48,27 @@ import {
   markFileAsSynced,
   moveItems,
   renameItem,
+  searchVault,
 } from "../../db/operations";
-import { uploadFileToTelegram } from "../../lib/telegram";
+import {
+  getTelegramDownloadUrl,
+  uploadFileToTelegram,
+} from "../../lib/telegram";
+
+const StreamPlayer = ({ url }: { url: string }) => {
+  const player = useVideoPlayer(url, (player) => {
+    player.play();
+  });
+
+  return (
+    <VideoView
+      player={player}
+      style={{ width: "100%", height: "100%" }}
+      nativeControls={true}
+      contentFit="contain"
+    />
+  );
+};
 
 export default function FilesScreen() {
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -47,6 +78,8 @@ export default function FilesScreen() {
   const [folderHistory, setFolderHistory] = useState<string[]>([]);
   const [items, setItems] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
 
   // Folder Creation State
   const [isFolderModalVisible, setFolderModalVisible] = useState(false);
@@ -62,10 +95,29 @@ export default function FilesScreen() {
   const [renameInput, setRenameInput] = useState("");
   const [isMoveModalVisible, setMoveModalVisible] = useState(false);
   const [allAvailableFolders, setAllAvailableFolders] = useState<any[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
 
-  useEffect(() => {
-    loadContents();
-  }, [currentFolderId]);
+  // --- PREVIEW STATE ---
+  const [previewItem, setPreviewItem] = useState<any>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+
+  const [isConfigured, setIsConfigured] = useState<boolean | null>(null);
+
+  useFocusEffect(
+    useCallback(() => {
+      const verifySetup = async () => {
+        const token = await SecureStore.getItemAsync("telegram_bot_token");
+        const chat = await SecureStore.getItemAsync("telegram_chat_id");
+        setIsConfigured(!!(token && chat));
+
+        if (!token || !chat) {
+          setIsLoading(false);
+        }
+      };
+      verifySetup();
+    }, []),
+  );
 
   const loadContents = async () => {
     setIsLoading(true);
@@ -78,6 +130,60 @@ export default function FilesScreen() {
       setIsLoading(false);
     }
   };
+
+  // --- HARDWARE BACK BUTTON LOGIC ---
+  useFocusEffect(
+    useCallback(() => {
+      const onBackPress = () => {
+        if (isSelectingView) {
+          closeSelectingView();
+          return true;
+        }
+        if (previewItem) {
+          setPreviewItem(null);
+          setPreviewUrl(null);
+          return true;
+        }
+        if (folderHistory.length > 0) {
+          goBack();
+          return true;
+        }
+        return false;
+      };
+
+      const subscription = BackHandler.addEventListener(
+        "hardwareBackPress",
+        onBackPress,
+      );
+
+      return () => subscription.remove();
+    }, [isSelectingView, folderHistory, previewItem]),
+  );
+
+  // --- SMART SEARCH & LOAD LOGIC ---
+  useEffect(() => {
+    // If the search bar is empty, just load the current folder normally
+    if (searchQuery.trim().length === 0) {
+      if (isConfigured) loadContents();
+      return;
+    }
+
+    // If typing, wait 300ms before querying the database (Debouncing)
+    const delayDebounceFn = setTimeout(async () => {
+      setIsLoading(true);
+      try {
+        const data = await searchVault(searchQuery.trim());
+        setItems([...data.folders, ...data.files]);
+      } catch (error) {
+        console.error("Search failed", error);
+      } finally {
+        setIsLoading(false);
+      }
+    }, 300);
+
+    // Cleanup the timer if the user types another letter before 300ms is up
+    return () => clearTimeout(delayDebounceFn);
+  }, [searchQuery, currentFolderId, isConfigured]);
 
   const navigateToFolder = (folderId: string, folderName: string) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Soft);
@@ -146,6 +252,96 @@ export default function FilesScreen() {
   };
 
   // --- OPERATIONS LOGIC ---
+  const handleDownloadAndShare = async () => {
+    if (selectedItems.length !== 1) return;
+
+    const fileToShare = items.find((i) => i.id === selectedItems[0]);
+    if (fileToShare.hasOwnProperty("parentId")) {
+      alert("You cannot download a folder directly.");
+      return;
+    }
+
+    setIsDownloading(true);
+    try {
+      const safeFileName = fileToShare.name.replace(/ /g, "_");
+      const destinationFile = new File(Paths.cache, safeFileName);
+
+      // NEW CODE: Check if the file already exists in the cache
+      if (!destinationFile.exists) {
+        // Only fetch the URL and download if we don't already have it
+        const url = await getTelegramDownloadUrl(fileToShare.telegramFileId);
+        await File.downloadFileAsync(url, destinationFile);
+      }
+
+      // Share the file directly (it's either newly downloaded or already cached)
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(destinationFile.uri);
+      } else {
+        alert("Sharing is not available on this device.");
+      }
+    } catch (error) {
+      console.error("Download failed:", error);
+      alert("Failed to prepare file for sharing.");
+    } finally {
+      setIsDownloading(false);
+      setActionMenuVisible(false);
+      closeSelectingView();
+    }
+  };
+
+  const handleSaveToDevice = async () => {
+    if (selectedItems.length !== 1) return;
+    const fileToSave = items.find((i) => i.id === selectedItems[0]);
+
+    if (fileToSave.hasOwnProperty("parentId")) {
+      alert("You cannot download a folder directly.");
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      const safeFileName = fileToSave.name.replace(/ /g, "_");
+      const destinationFile = new File(Paths.cache, safeFileName);
+
+      // Check cache first to avoid re-downloading
+      if (!destinationFile.exists) {
+        const url = await getTelegramDownloadUrl(fileToSave.telegramFileId);
+        await File.downloadFileAsync(url, destinationFile);
+      }
+
+      // Check if the file is a Photo or Video
+      const isMedia =
+        fileToSave.mimeType.startsWith("image/") ||
+        fileToSave.mimeType.startsWith("video/");
+
+      if (isMedia) {
+        // Request gallery permissions and save directly!
+        const { status } = await MediaLibrary.requestPermissionsAsync(true);
+        if (status === "granted") {
+          await MediaLibrary.saveToLibraryAsync(destinationFile.uri);
+          alert("✅ Saved directly to your phone's Gallery!");
+        } else {
+          alert("Permission required to save to Gallery.");
+        }
+      } else {
+        // For documents/PDFs, the Share Sheet is the safest native way to hit the "Downloads" folder
+        alert(
+          "For documents, please tap 'Save to Files' or 'Downloads' in the menu that appears.",
+        );
+        await Sharing.shareAsync(destinationFile.uri, {
+          dialogTitle: "Save to Downloads...",
+        });
+      }
+    } catch (error) {
+      console.error("Save failed:", error);
+      alert("Failed to save file.");
+    } finally {
+      setIsSaving(false);
+      setActionMenuVisible(false);
+      closeSelectingView();
+    }
+  };
+
   const handleCreateFolder = async () => {
     if (!newFolderName.trim()) return;
     try {
@@ -234,6 +430,27 @@ export default function FilesScreen() {
     await loadContents();
   };
 
+  const handleFileTap = async (item: any) => {
+    if (!item.telegramFileId) {
+      alert("This file is still uploading.");
+      return;
+    }
+
+    setPreviewItem(item);
+    setIsPreviewLoading(true);
+
+    try {
+      // Fetch the temporary, 1-hour streaming link from Telegram
+      const url = await getTelegramDownloadUrl(item.telegramFileId);
+      setPreviewUrl(url);
+    } catch (error) {
+      alert("Failed to load preview.");
+      setPreviewItem(null);
+    } finally {
+      setIsPreviewLoading(false);
+    }
+  };
+
   // --- RENDER HELPERS ---
   const renderItem = ({ item }: { item: any }) => {
     const isFolder = item.hasOwnProperty("parentId");
@@ -245,7 +462,7 @@ export default function FilesScreen() {
             ? selectItem(item.id)
             : isFolder
               ? navigateToFolder(item.id, item.name)
-              : null
+              : handleFileTap(item)
         }
         onLongPress={() => handleItemLongPress(item)}
       >
@@ -288,6 +505,31 @@ export default function FilesScreen() {
       </TouchableOpacity>
     );
   };
+
+  if (isConfigured === false) {
+    return (
+      <SafeAreaView className="flex-1 px-4 bg-slate-900 justify-center items-center">
+        <View className="items-center justify-center p-6 border rounded-3xl bg-white/5 border-white/10 w-full">
+          <Lock size={48} color="#64748b" className="mb-4" />
+          <Text className="text-xl font-bold text-white mb-2">
+            Vault Locked
+          </Text>
+          <Text className="text-center text-slate-400 mb-6">
+            You need to configure your Telegram API credentials to access and
+            upload files.
+          </Text>
+          <TouchableOpacity
+            onPress={() => router.navigate("/(tabs)/settings")}
+            className="w-full py-4 bg-blue-500 rounded-xl"
+          >
+            <Text className="font-bold text-white text-center text-lg">
+              Go to Settings
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView edges={["top"]} className="flex-1 px-4 bg-slate-900">
@@ -349,6 +591,29 @@ export default function FilesScreen() {
           </View>
         )}
       </View>
+
+      {/* --- GLOBAL SEARCH BAR --- */}
+      {!isSelectingView && (
+        <View className="flex-row items-center px-4 py-3 mb-4 border rounded-2xl bg-white/5 border-white/10">
+          <Search size={20} color="#64748b" />
+          <TextInput
+            className="flex-1 ml-3 text-base text-white"
+            placeholder="Search your vault..."
+            placeholderTextColor="#64748b"
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            autoCorrect={false}
+          />
+          {searchQuery.length > 0 && (
+            <TouchableOpacity
+              onPress={() => setSearchQuery("")}
+              className="p-1"
+            >
+              <X size={20} color="#94a3b8" />
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
 
       {/* --- MAIN FILE LIST --- */}
       {isLoading ? (
@@ -430,6 +695,57 @@ export default function FilesScreen() {
             <Text className="text-slate-400 mb-4 font-semibold px-2">
               Bulk Actions ({selectedItems.length} selected)
             </Text>
+
+            <TouchableOpacity
+              className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId") ? "bg-white/5" : "opacity-50"}`}
+              onPress={handleSaveToDevice}
+              disabled={
+                selectedItems.length !== 1 ||
+                !!items
+                  .find((i) => i.id === selectedItems[0])
+                  ?.hasOwnProperty("parentId")
+              }
+            >
+              {isSaving ? (
+                <ActivityIndicator size="small" color="#ffffff" />
+              ) : (
+                <Download
+                  size={24}
+                  color={selectedItems.length === 1 ? "#ffffff" : "#64748b"}
+                />
+              )}
+              <Text
+                className={`text-lg font-semibold ml-4 ${selectedItems.length === 1 ? "text-white" : "text-slate-500"}`}
+              >
+                {isSaving ? "Saving..." : "Save to Phone"}
+              </Text>
+            </TouchableOpacity>
+
+            {/* NEW SHARE BUTTON */}
+            <TouchableOpacity
+              className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId") ? "bg-white/5" : "opacity-50"}`}
+              onPress={handleDownloadAndShare}
+              disabled={
+                selectedItems.length !== 1 ||
+                !!items
+                  .find((i) => i.id === selectedItems[0])
+                  ?.hasOwnProperty("parentId")
+              }
+            >
+              {isDownloading ? (
+                <ActivityIndicator size="small" color="#ffffff" />
+              ) : (
+                <Share2
+                  size={24}
+                  color={selectedItems.length === 1 ? "#ffffff" : "#64748b"}
+                />
+              )}
+              <Text
+                className={`text-lg font-semibold ml-4 ${selectedItems.length === 1 ? "text-white" : "text-slate-500"}`}
+              >
+                {isDownloading ? "Preparing File..." : "Share / Export"}
+              </Text>
+            </TouchableOpacity>
 
             <TouchableOpacity
               className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 ? "bg-white/5" : "opacity-50"}`}
@@ -553,6 +869,72 @@ export default function FilesScreen() {
             />
           </View>
         </TouchableOpacity>
+      </Modal>
+      {/* --- MODAL: MEDIA PREVIEW --- */}
+      <Modal
+        animationType="fade"
+        transparent={true}
+        visible={!!previewItem}
+        onRequestClose={() => {
+          setPreviewItem(null);
+          setPreviewUrl(null);
+        }}
+      >
+        <View className="flex-1 bg-black">
+          {/* Preview Header */}
+          <SafeAreaView
+            edges={["top"]}
+            className="absolute z-10 flex-row items-center justify-between w-full p-4 bg-black/50"
+          >
+            <Text
+              className="flex-1 text-lg font-bold text-white"
+              numberOfLines={1}
+            >
+              {previewItem?.name}
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                setPreviewItem(null);
+                setPreviewUrl(null);
+              }}
+              className="p-2 bg-white/10 rounded-full"
+            >
+              <X size={24} color="#ffffff" />
+            </TouchableOpacity>
+          </SafeAreaView>
+
+          {/* Preview Content */}
+          <View className="items-center justify-center flex-1">
+            {isPreviewLoading ? (
+              <ActivityIndicator size="large" color="#3b82f6" />
+            ) : previewUrl ? (
+              <>
+                {previewItem?.mimeType.startsWith("image/") ? (
+                  <Image
+                    source={{ uri: previewUrl }}
+                    style={{ width: "100%", height: "100%" }}
+                    contentFit="contain"
+                    transition={200}
+                  />
+                ) : previewItem?.mimeType.startsWith("video/") ||
+                  previewItem?.mimeType.startsWith("audio/") ? (
+                  <StreamPlayer url={previewUrl} />
+                ) : (
+                  <View className="items-center justify-center p-6">
+                    <FileText size={64} color="#64748b" className="mb-4" />
+                    <Text className="text-xl font-bold text-white text-center mb-2">
+                      No Preview Available
+                    </Text>
+                    <Text className="text-slate-400 text-center">
+                      Previewing {previewItem?.mimeType} files directly in the
+                      app is not currently supported.
+                    </Text>
+                  </View>
+                )}
+              </>
+            ) : null}
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );

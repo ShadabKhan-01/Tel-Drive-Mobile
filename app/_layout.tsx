@@ -6,7 +6,7 @@ import * as NavigationBar from "expo-navigation-bar";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, View } from "react-native";
+import { ActivityIndicator, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { initializeDatabase } from "../db/operations";
 
@@ -15,10 +15,11 @@ export default function RootLayout() {
 
   useEffect(() => {
     const setupApp = async () => {
-      // if (Platform.OS === "android") {
-      await NavigationBar.setBackgroundColorAsync("#0f172a");
-      await NavigationBar.setButtonStyleAsync("light");
-      // }
+      if (Platform.OS === "android") {
+        // REMOVE the setBackgroundColorAsync line
+        // KEEP this line so the home/back icons stay white on our dark background
+        await NavigationBar.setButtonStyleAsync("light");
+      }
       await initializeDatabase();
       setIsDbReady(true);
     };
