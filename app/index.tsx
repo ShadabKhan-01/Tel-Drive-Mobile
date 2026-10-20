@@ -26,9 +26,9 @@ const ONBOARDING_STEPS = [
   },
   {
     icon: <KeySquare size={48} color="#f59e0b" />,
-    title: "Step 3: Get Channel ID",
+    title: "Step 3: Connect Channel",
     description:
-      "You need the numeric ID of your channel (it usually starts with -100).\n\nYou can get this by forwarding a message from your channel to @userinfobot, or by logging into Telegram Web.",
+      "Send any message (e.g. 'setup') in your channel.\n\nIn Settings, you can simply tap '✨ Auto-Detect Channel' and the app will detect it automatically! You can also paste your public @username or -100... ID.",
   },
 ];
 

@@ -9,9 +9,12 @@ import * as SecureStore from "expo-secure-store";
 import * as Sharing from "expo-sharing";
 import { useVideoPlayer, VideoView } from "expo-video";
 import {
+  ArrowDownAZ,
+  ArrowUpDown,
   CheckCircle2,
   ChevronLeft,
   Circle,
+  Clock,
   Download,
   Edit3,
   EllipsisVertical,
@@ -19,17 +22,20 @@ import {
   Folder,
   FolderOutput,
   FolderPlus,
+  HardDrive,
   Lock,
   Move,
   Search,
   Share2,
+  SlidersHorizontal,
   Trash2,
   UploadCloud,
   X,
 } from "lucide-react-native";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   BackHandler,
   FlatList,
   Modal,
@@ -43,12 +49,15 @@ import {
   createFolder,
   deleteItems,
   getAllFolders,
+  getDescendantFolderIds,
   getFolderContents,
   insertLocalFile,
   markFileAsSynced,
   moveItems,
+  removeLocalFile,
   renameItem,
   searchVault,
+  updateLocalCacheUri,
 } from "../../db/operations";
 import {
   getTelegramDownloadUrl,
@@ -56,8 +65,8 @@ import {
 } from "../../lib/telegram";
 
 const StreamPlayer = ({ url }: { url: string }) => {
-  const player = useVideoPlayer(url, (player) => {
-    player.play();
+  const player = useVideoPlayer(url, (p) => {
+    p.play();
   });
 
   return (
@@ -70,16 +79,19 @@ const StreamPlayer = ({ url }: { url: string }) => {
   );
 };
 
+type SortField = "date" | "name" | "size";
+type SortOrder = "asc" | "desc";
+type FilterType = "all" | "media" | "docs";
+
 export default function FilesScreen() {
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
-  const [currentFolderName, setCurrentFolderName] = useState<string | null>(
-    null,
-  );
+  const [currentFolderName, setCurrentFolderName] = useState<string | null>(null);
   const [folderHistory, setFolderHistory] = useState<string[]>([]);
   const [items, setItems] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isDownloading, setIsDownloading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
 
   // Folder Creation State
   const [isFolderModalVisible, setFolderModalVisible] = useState(false);
@@ -97,7 +109,13 @@ export default function FilesScreen() {
   const [allAvailableFolders, setAllAvailableFolders] = useState<any[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // --- PREVIEW STATE ---
+  // Sorting & Filtering State
+  const [sortField, setSortField] = useState<SortField>("date");
+  const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
+  const [filterType, setFilterType] = useState<FilterType>("all");
+  const [isSortModalVisible, setSortModalVisible] = useState(false);
+
+  // Preview State
   const [previewItem, setPreviewItem] = useState<any>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
@@ -125,13 +143,13 @@ export default function FilesScreen() {
       const data = await getFolderContents(currentFolderId);
       setItems([...data.folders, ...data.files]);
     } catch (error) {
-      console.error("Failed to load", error);
+      console.error("Failed to load contents:", error);
     } finally {
       setIsLoading(false);
     }
   };
 
-  // --- HARDWARE BACK BUTTON LOGIC ---
+  // Hardware back button handling
   useFocusEffect(
     useCallback(() => {
       const onBackPress = () => {
@@ -160,28 +178,25 @@ export default function FilesScreen() {
     }, [isSelectingView, folderHistory, previewItem]),
   );
 
-  // --- SMART SEARCH & LOAD LOGIC ---
+  // Search logic with debouncing
   useEffect(() => {
-    // If the search bar is empty, just load the current folder normally
     if (searchQuery.trim().length === 0) {
       if (isConfigured) loadContents();
       return;
     }
 
-    // If typing, wait 300ms before querying the database (Debouncing)
     const delayDebounceFn = setTimeout(async () => {
       setIsLoading(true);
       try {
         const data = await searchVault(searchQuery.trim());
         setItems([...data.folders, ...data.files]);
       } catch (error) {
-        console.error("Search failed", error);
+        console.error("Search failed:", error);
       } finally {
         setIsLoading(false);
       }
     }, 300);
 
-    // Cleanup the timer if the user types another letter before 300ms is up
     return () => clearTimeout(delayDebounceFn);
   }, [searchQuery, currentFolderId, isConfigured]);
 
@@ -202,7 +217,7 @@ export default function FilesScreen() {
     setCurrentFolderName(null);
   };
 
-  // --- SELECTION HELPERS ---
+  // Selection helpers
   const handleItemLongPress = (item: any) => {
     setSelectingView(true);
     selectItem(item.id);
@@ -213,7 +228,7 @@ export default function FilesScreen() {
     setSelectedItems((prev) => {
       if (prev.includes(itemId)) {
         const newSelected = prev.filter((id) => id !== itemId);
-        if (newSelected.length === 0) setSelectingView(false); // Auto-close if none selected
+        if (newSelected.length === 0) setSelectingView(false);
         return newSelected;
       } else {
         return [...prev, itemId];
@@ -228,15 +243,14 @@ export default function FilesScreen() {
   };
 
   const selectAll = () => {
-    if (selectedItems.length === items.length) {
+    if (selectedItems.length === filteredAndSortedItems.length) {
       setSelectedItems([]);
       setSelectingView(false);
     } else {
-      setSelectedItems(items.map((item) => item.id));
+      setSelectedItems(filteredAndSortedItems.map((item) => item.id));
     }
   };
 
-  // Helper to split selected IDs into folders and files for DB operations
   const getSelectedTypes = () => {
     const selectedFolders = items
       .filter(
@@ -251,37 +265,88 @@ export default function FilesScreen() {
     return { selectedFolders, selectedFiles };
   };
 
-  // --- OPERATIONS LOGIC ---
+  // Filter and Sort Pipeline
+  const filteredAndSortedItems = useMemo(() => {
+    // 1. Filter
+    let result = items.filter((item) => {
+      const isFolder = item.hasOwnProperty("parentId");
+      if (isFolder) return true; // Keep folders visible across filters
+      if (filterType === "media") {
+        return (
+          item.mimeType?.startsWith("image/") ||
+          item.mimeType?.startsWith("video/") ||
+          item.mimeType?.startsWith("audio/")
+        );
+      }
+      if (filterType === "docs") {
+        return !(
+          item.mimeType?.startsWith("image/") ||
+          item.mimeType?.startsWith("video/") ||
+          item.mimeType?.startsWith("audio/")
+        );
+      }
+      return true;
+    });
+
+    // 2. Separate folders and files
+    const foldersList = result.filter((i) => i.hasOwnProperty("parentId"));
+    const filesList = result.filter((i) => !i.hasOwnProperty("parentId"));
+
+    // 3. Sort comparator
+    const comparator = (a: any, b: any) => {
+      let comparison = 0;
+      if (sortField === "name") {
+        comparison = a.name.localeCompare(b.name);
+      } else if (sortField === "size") {
+        comparison = (a.size || 0) - (b.size || 0);
+      } else {
+        // Date
+        const dateA = new Date(a.createdAt).getTime();
+        const dateB = new Date(b.createdAt).getTime();
+        comparison = dateA - dateB;
+      }
+      return sortOrder === "asc" ? comparison : -comparison;
+    };
+
+    foldersList.sort((a, b) => a.name.localeCompare(b.name));
+    filesList.sort(comparator);
+
+    return [...foldersList, ...filesList];
+  }, [items, filterType, sortField, sortOrder]);
+
+  // Operations
   const handleDownloadAndShare = async () => {
     if (selectedItems.length !== 1) return;
 
     const fileToShare = items.find((i) => i.id === selectedItems[0]);
-    if (fileToShare.hasOwnProperty("parentId")) {
-      alert("You cannot download a folder directly.");
+    if (!fileToShare || fileToShare.hasOwnProperty("parentId")) {
+      Alert.alert("Notice", "You cannot download a folder directly.");
       return;
     }
 
     setIsDownloading(true);
     try {
       const safeFileName = fileToShare.name.replace(/ /g, "_");
-      const destinationFile = new File(Paths.cache, safeFileName);
+      // Unique cache filename using ID prefix to prevent collisions
+      const destinationFile = new File(
+        Paths.cache,
+        `${fileToShare.id}_${safeFileName}`,
+      );
 
-      // NEW CODE: Check if the file already exists in the cache
       if (!destinationFile.exists) {
-        // Only fetch the URL and download if we don't already have it
         const url = await getTelegramDownloadUrl(fileToShare.telegramFileId);
         await File.downloadFileAsync(url, destinationFile);
+        await updateLocalCacheUri(fileToShare.id, destinationFile.uri);
       }
 
-      // Share the file directly (it's either newly downloaded or already cached)
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(destinationFile.uri);
       } else {
-        alert("Sharing is not available on this device.");
+        Alert.alert("Notice", "Sharing is not available on this device.");
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error("Download failed:", error);
-      alert("Failed to prepare file for sharing.");
+      Alert.alert("Download Error", error.message || "Failed to prepare file for sharing.");
     } finally {
       setIsDownloading(false);
       setActionMenuVisible(false);
@@ -293,48 +358,49 @@ export default function FilesScreen() {
     if (selectedItems.length !== 1) return;
     const fileToSave = items.find((i) => i.id === selectedItems[0]);
 
-    if (fileToSave.hasOwnProperty("parentId")) {
-      alert("You cannot download a folder directly.");
+    if (!fileToSave || fileToSave.hasOwnProperty("parentId")) {
+      Alert.alert("Notice", "You cannot download a folder directly.");
       return;
     }
 
     setIsSaving(true);
     try {
       const safeFileName = fileToSave.name.replace(/ /g, "_");
-      const destinationFile = new File(Paths.cache, safeFileName);
+      const destinationFile = new File(
+        Paths.cache,
+        `${fileToSave.id}_${safeFileName}`,
+      );
 
-      // Check cache first to avoid re-downloading
       if (!destinationFile.exists) {
         const url = await getTelegramDownloadUrl(fileToSave.telegramFileId);
         await File.downloadFileAsync(url, destinationFile);
+        await updateLocalCacheUri(fileToSave.id, destinationFile.uri);
       }
 
-      // Check if the file is a Photo or Video
       const isMedia =
         fileToSave.mimeType.startsWith("image/") ||
         fileToSave.mimeType.startsWith("video/");
 
       if (isMedia) {
-        // Request gallery permissions and save directly!
         const { status } = await MediaLibrary.requestPermissionsAsync(true);
         if (status === "granted") {
           await MediaLibrary.saveToLibraryAsync(destinationFile.uri);
-          alert("✅ Saved directly to your phone's Gallery!");
+          Alert.alert("Success", "Saved directly to your phone's Gallery!");
         } else {
-          alert("Permission required to save to Gallery.");
+          Alert.alert("Permission Required", "Gallery permission is required to save photos/videos.");
         }
       } else {
-        // For documents/PDFs, the Share Sheet is the safest native way to hit the "Downloads" folder
-        alert(
-          "For documents, please tap 'Save to Files' or 'Downloads' in the menu that appears.",
+        Alert.alert(
+          "Save Document",
+          "Please tap 'Save to Files' or choose your preferred folder in the menu that appears.",
         );
         await Sharing.shareAsync(destinationFile.uri, {
-          dialogTitle: "Save to Downloads...",
+          dialogTitle: "Save file...",
         });
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error("Save failed:", error);
-      alert("Failed to save file.");
+      Alert.alert("Save Failed", error.message || "Failed to save file.");
     } finally {
       setIsSaving(false);
       setActionMenuVisible(false);
@@ -349,8 +415,8 @@ export default function FilesScreen() {
       setNewFolderName("");
       setFolderModalVisible(false);
       await loadContents();
-    } catch (error) {
-      alert("Failed to create folder.");
+    } catch {
+      Alert.alert("Error", "Failed to create folder.");
     }
   };
 
@@ -358,35 +424,101 @@ export default function FilesScreen() {
     try {
       const result = await DocumentPicker.getDocumentAsync({
         copyToCacheDirectory: true,
+        multiple: true,
       });
-      if (result.canceled || !result.assets) return;
 
-      const file = result.assets[0];
-      const localFileId = await insertLocalFile(
-        file.name,
-        currentFolderId,
-        file.mimeType || "",
-        file.size || 0,
-      );
-      await loadContents();
+      if (result.canceled || !result.assets || result.assets.length === 0) return;
 
-      const telegramFileId = await uploadFileToTelegram(
-        file.uri,
-        file.mimeType || "",
-        file.name,
-      );
-      await markFileAsSynced(localFileId, telegramFileId);
-      await loadContents();
-    } catch (error) {
-      alert("Upload failed. Check limits.");
+      const customBase = await SecureStore.getItemAsync("telegram_api_base");
+      const isCustomServer = !!(customBase && customBase.trim().length > 0);
+      const MAX_PUBLIC_API_SIZE = 50 * 1024 * 1024; // 50MB
+
+      const filesToUpload = result.assets;
+      const totalCount = filesToUpload.length;
+
+      for (let i = 0; i < totalCount; i++) {
+        const file = filesToUpload[i];
+
+        // Size check for standard Telegram Bot API
+        if (!isCustomServer && (file.size || 0) > MAX_PUBLIC_API_SIZE) {
+          Alert.alert(
+            "File Exceeds 50MB Limit",
+            `"${file.name}" is ${((file.size || 0) / 1024 / 1024).toFixed(1)} MB.\n\nStandard Telegram Bot API limits uploads to 50MB. Run a local Bot API server and configure it in Settings for files up to 2GB.`,
+          );
+          continue;
+        }
+
+        setUploadStatusText(`Uploading ${i + 1} of ${totalCount}...`);
+
+        let localFileId: string | null = null;
+        try {
+          localFileId = await insertLocalFile(
+            file.name,
+            currentFolderId,
+            file.mimeType || "application/octet-stream",
+            file.size || 0,
+          );
+          await loadContents();
+
+          const uploadResult = await uploadFileToTelegram(
+            file.uri,
+            file.mimeType || "application/octet-stream",
+            file.name,
+          );
+
+          await markFileAsSynced(
+            localFileId,
+            uploadResult.fileId,
+            uploadResult.messageId,
+          );
+          await loadContents();
+        } catch (error: any) {
+          console.error("Upload error for file:", file.name, error);
+          // Rollback the local phantom file entry
+          if (localFileId) {
+            await removeLocalFile(localFileId);
+            await loadContents();
+          }
+          Alert.alert(
+            "Upload Failed",
+            error.message || `Failed to upload "${file.name}".`,
+          );
+        }
+      }
+    } catch (error: any) {
+      Alert.alert("Picker Error", error.message || "Failed to select files.");
+    } finally {
+      setUploadStatusText(null);
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     const { selectedFolders, selectedFiles } = getSelectedTypes();
-    await deleteItems(selectedFolders, selectedFiles);
-    closeSelectingView();
-    await loadContents();
+    const totalCount = selectedFolders.length + selectedFiles.length;
+    if (totalCount === 0) return;
+
+    Alert.alert(
+      "Confirm Deletion",
+      `Are you sure you want to delete ${totalCount} item${totalCount > 1 ? "s" : ""}? This will permanently remove them from your Telegram cloud and free local storage.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            setIsLoading(true);
+            try {
+              await deleteItems(selectedFolders, selectedFiles);
+            } catch (e) {
+              console.error("Delete failed:", e);
+            } finally {
+              closeSelectingView();
+              await loadContents();
+            }
+          },
+        },
+      ],
+    );
   };
 
   const openRenameModal = () => {
@@ -414,8 +546,11 @@ export default function FilesScreen() {
     const folders = await getAllFolders();
     const { selectedFolders } = getSelectedTypes();
 
-    // Filter out currently selected folders so you can't move a folder into itself
-    const safeFolders = folders.filter((f) => !selectedFolders.includes(f.id));
+    // Prevent circular moves: filter out selected folders AND all their descendants
+    const descendantIds = await getDescendantFolderIds(selectedFolders);
+    const forbiddenIds = new Set([...selectedFolders, ...descendantIds]);
+
+    const safeFolders = folders.filter((f) => !forbiddenIds.has(f.id));
 
     setAllAvailableFolders(safeFolders);
     setActionMenuVisible(false);
@@ -432,7 +567,7 @@ export default function FilesScreen() {
 
   const handleFileTap = async (item: any) => {
     if (!item.telegramFileId) {
-      alert("This file is still uploading.");
+      Alert.alert("Notice", "This file is currently uploading.");
       return;
     }
 
@@ -440,18 +575,23 @@ export default function FilesScreen() {
     setIsPreviewLoading(true);
 
     try {
-      // Fetch the temporary, 1-hour streaming link from Telegram
-      const url = await getTelegramDownloadUrl(item.telegramFileId);
-      setPreviewUrl(url);
-    } catch (error) {
-      alert("Failed to load preview.");
+      const safeFileName = item.name.replace(/ /g, "_");
+      const cachedFile = new File(Paths.cache, `${item.id}_${safeFileName}`);
+
+      if (cachedFile.exists) {
+        setPreviewUrl(cachedFile.uri);
+      } else {
+        const url = await getTelegramDownloadUrl(item.telegramFileId);
+        setPreviewUrl(url);
+      }
+    } catch (error: any) {
+      Alert.alert("Preview Failed", error.message || "Failed to load preview.");
       setPreviewItem(null);
     } finally {
       setIsPreviewLoading(false);
     }
   };
 
-  // --- RENDER HELPERS ---
   const renderItem = ({ item }: { item: any }) => {
     const isFolder = item.hasOwnProperty("parentId");
     return (
@@ -511,12 +651,9 @@ export default function FilesScreen() {
       <SafeAreaView className="flex-1 px-4 bg-slate-900 justify-center items-center">
         <View className="items-center justify-center p-6 border rounded-3xl bg-white/5 border-white/10 w-full">
           <Lock size={48} color="#64748b" className="mb-4" />
-          <Text className="text-xl font-bold text-white mb-2">
-            Vault Locked
-          </Text>
+          <Text className="text-xl font-bold text-white mb-2">Vault Locked</Text>
           <Text className="text-center text-slate-400 mb-6">
-            You need to configure your Telegram API credentials to access and
-            upload files.
+            You need to configure your Telegram credentials to access and upload files.
           </Text>
           <TouchableOpacity
             onPress={() => router.navigate("/(tabs)/settings")}
@@ -534,7 +671,7 @@ export default function FilesScreen() {
   return (
     <SafeAreaView edges={["top"]} className="flex-1 px-4 bg-slate-900">
       {/* --- HEADER --- */}
-      <View className="flex-row items-center justify-between pb-4 mb-4 border-b border-white/10 mt-2">
+      <View className="flex-row items-center justify-between pb-4 mb-3 border-b border-white/10 mt-2">
         <View className="flex-row items-center flex-1 pr-4">
           {folderHistory.length > 0 && (
             <TouchableOpacity onPress={goBack} className="mr-3">
@@ -548,71 +685,108 @@ export default function FilesScreen() {
           </Text>
         </View>
 
-        {/* Top Right Action Buttons */}
         {!isSelectingView ? (
-          <View className="flex-row gap-3">
+          <View className="flex-row gap-2">
+            <TouchableOpacity
+              onPress={() => setSortModalVisible(true)}
+              className="p-3 border rounded-full bg-slate-800 border-white/10"
+            >
+              <ArrowUpDown size={20} color="#94a3b8" />
+            </TouchableOpacity>
             <TouchableOpacity
               onPress={() => setFolderModalVisible(true)}
               className="p-3 border rounded-full bg-slate-800 border-white/10"
             >
-              <FolderPlus size={24} color="#60a5fa" />
+              <FolderPlus size={20} color="#60a5fa" />
             </TouchableOpacity>
             <TouchableOpacity
               onPress={handleFileUpload}
               className="p-3 bg-blue-500 rounded-full"
             >
-              <UploadCloud size={24} color="#ffffff" />
+              <UploadCloud size={20} color="#ffffff" />
             </TouchableOpacity>
           </View>
         ) : (
-          <View className="flex-row gap-3">
+          <View className="flex-row gap-2 items-center">
             <TouchableOpacity
               onPress={selectAll}
-              className="p-3 border rounded-full bg-slate-800 border-white/10 flex-row items-center gap-2"
+              className="p-2 border rounded-full bg-slate-800 border-white/10"
             >
-              <Text className="font-semibold text-white px-2">
-                {selectedItems.length === items.length
-                  ? "Deselect All"
-                  : "Select All"}
+              <Text className="font-semibold text-white px-2 text-xs">
+                {selectedItems.length === filteredAndSortedItems.length
+                  ? "Deselect"
+                  : "All"}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
               className="p-3 border rounded-full bg-slate-800 border-white/10"
               onPress={() => setActionMenuVisible(true)}
             >
-              <EllipsisVertical size={24} color="#ffffff" />
+              <EllipsisVertical size={20} color="#ffffff" />
             </TouchableOpacity>
             <TouchableOpacity
               className="p-3 bg-slate-800 rounded-full"
               onPress={closeSelectingView}
             >
-              <X size={24} color="#ffffff" />
+              <X size={20} color="#ffffff" />
             </TouchableOpacity>
           </View>
         )}
       </View>
 
-      {/* --- GLOBAL SEARCH BAR --- */}
-      {!isSelectingView && (
-        <View className="flex-row items-center px-4 py-3 mb-4 border rounded-2xl bg-white/5 border-white/10">
-          <Search size={20} color="#64748b" />
-          <TextInput
-            className="flex-1 ml-3 text-base text-white"
-            placeholder="Search your vault..."
-            placeholderTextColor="#64748b"
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            autoCorrect={false}
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity
-              onPress={() => setSearchQuery("")}
-              className="p-1"
-            >
-              <X size={20} color="#94a3b8" />
-            </TouchableOpacity>
-          )}
+      {/* --- UPLOAD STATUS BANNER --- */}
+      {uploadStatusText && (
+        <View className="mb-3 p-3 bg-blue-500/20 border border-blue-500/30 rounded-xl flex-row items-center">
+          <ActivityIndicator size="small" color="#60a5fa" className="mr-3" />
+          <Text className="text-blue-300 font-medium text-sm flex-1">
+            {uploadStatusText}
+          </Text>
         </View>
+      )}
+
+      {/* --- GLOBAL SEARCH & FILTER TABS --- */}
+      {!isSelectingView && (
+        <>
+          <View className="flex-row items-center px-4 py-3 mb-3 border rounded-2xl bg-white/5 border-white/10">
+            <Search size={20} color="#64748b" />
+            <TextInput
+              className="flex-1 ml-3 text-base text-white"
+              placeholder="Search files and folders..."
+              placeholderTextColor="#64748b"
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              autoCorrect={false}
+            />
+            {searchQuery.length > 0 && (
+              <TouchableOpacity onPress={() => setSearchQuery("")} className="p-1">
+                <X size={20} color="#94a3b8" />
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {/* Filter Chips */}
+          <View className="flex-row gap-2 mb-3">
+            {(["all", "media", "docs"] as FilterType[]).map((type) => (
+              <TouchableOpacity
+                key={type}
+                onPress={() => setFilterType(type)}
+                className={`px-4 py-1.5 rounded-full border ${
+                  filterType === type
+                    ? "bg-blue-500/20 border-blue-500 text-blue-400"
+                    : "bg-white/5 border-white/10 text-slate-400"
+                }`}
+              >
+                <Text
+                  className={`text-xs font-semibold uppercase ${
+                    filterType === type ? "text-blue-400" : "text-slate-400"
+                  }`}
+                >
+                  {type === "all" ? "All" : type === "media" ? "Photos & Videos" : "Documents"}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </>
       )}
 
       {/* --- MAIN FILE LIST --- */}
@@ -622,7 +796,7 @@ export default function FilesScreen() {
         </View>
       ) : (
         <FlatList
-          data={items}
+          data={filteredAndSortedItems}
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
           showsVerticalScrollIndicator={false}
@@ -634,6 +808,72 @@ export default function FilesScreen() {
         />
       )}
 
+      {/* --- MODAL: SORT OPTIONS --- */}
+      <Modal
+        animationType="fade"
+        transparent={true}
+        visible={isSortModalVisible}
+        onRequestClose={() => setSortModalVisible(false)}
+      >
+        <TouchableOpacity
+          className="flex-1 bg-black/60 justify-end"
+          activeOpacity={1}
+          onPress={() => setSortModalVisible(false)}
+        >
+          <View
+            className="p-6 pb-10 bg-slate-900 border-t border-white/10 rounded-t-3xl"
+            onStartShouldSetResponder={() => true}
+          >
+            <Text className="text-lg font-bold text-white mb-4">Sort By</Text>
+
+            <TouchableOpacity
+              className="flex-row items-center py-3 border-b border-white/5"
+              onPress={() => {
+                setSortField("date");
+                setSortOrder(sortField === "date" && sortOrder === "desc" ? "asc" : "desc");
+                setSortModalVisible(false);
+              }}
+            >
+              <Clock size={20} color="#60a5fa" className="mr-3" />
+              <Text className="text-white text-base flex-1">
+                Date Modified {sortField === "date" ? `(${sortOrder === "desc" ? "Newest first" : "Oldest first"})` : ""}
+              </Text>
+              {sortField === "date" && <CheckCircle2 size={20} color="#3b82f6" />}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              className="flex-row items-center py-3 border-b border-white/5"
+              onPress={() => {
+                setSortField("name");
+                setSortOrder(sortField === "name" && sortOrder === "asc" ? "desc" : "asc");
+                setSortModalVisible(false);
+              }}
+            >
+              <ArrowDownAZ size={20} color="#a78bfa" className="mr-3" />
+              <Text className="text-white text-base flex-1">
+                Name {sortField === "name" ? `(${sortOrder === "asc" ? "A to Z" : "Z to A"})` : ""}
+              </Text>
+              {sortField === "name" && <CheckCircle2 size={20} color="#3b82f6" />}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              className="flex-row items-center py-3"
+              onPress={() => {
+                setSortField("size");
+                setSortOrder(sortField === "size" && sortOrder === "desc" ? "asc" : "desc");
+                setSortModalVisible(false);
+              }}
+            >
+              <HardDrive size={20} color="#34d399" className="mr-3" />
+              <Text className="text-white text-base flex-1">
+                File Size {sortField === "size" ? `(${sortOrder === "desc" ? "Largest first" : "Smallest first"})` : ""}
+              </Text>
+              {sortField === "size" && <CheckCircle2 size={20} color="#3b82f6" />}
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
       {/* --- MODAL: CREATE FOLDER --- */}
       <Modal
         animationType="fade"
@@ -643,9 +883,7 @@ export default function FilesScreen() {
       >
         <View className="items-center justify-center flex-1 px-6 bg-black/60">
           <View className="w-full p-6 border bg-slate-900 rounded-3xl border-white/10">
-            <Text className="mb-4 text-xl font-bold text-white">
-              Create New Folder
-            </Text>
+            <Text className="mb-4 text-xl font-bold text-white">Create New Folder</Text>
             <TextInput
               className="p-4 mb-6 text-white border rounded-xl bg-white/5 border-white/10"
               placeholder="Folder Name"
@@ -676,7 +914,7 @@ export default function FilesScreen() {
         </View>
       </Modal>
 
-      {/* --- MODAL: ACTION MENU (BOTTOM SHEET) --- */}
+      {/* --- MODAL: ACTION MENU --- */}
       <Modal
         animationType="slide"
         transparent={true}
@@ -697,67 +935,69 @@ export default function FilesScreen() {
             </Text>
 
             <TouchableOpacity
-              className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId") ? "bg-white/5" : "opacity-50"}`}
+              className={`flex-row items-center p-4 mb-2 rounded-2xl ${
+                selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId")
+                  ? "bg-white/5"
+                  : "opacity-50"
+              }`}
               onPress={handleSaveToDevice}
               disabled={
                 selectedItems.length !== 1 ||
-                !!items
-                  .find((i) => i.id === selectedItems[0])
-                  ?.hasOwnProperty("parentId")
+                !!items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId")
               }
             >
               {isSaving ? (
                 <ActivityIndicator size="small" color="#ffffff" />
               ) : (
-                <Download
-                  size={24}
-                  color={selectedItems.length === 1 ? "#ffffff" : "#64748b"}
-                />
+                <Download size={24} color={selectedItems.length === 1 ? "#ffffff" : "#64748b"} />
               )}
               <Text
-                className={`text-lg font-semibold ml-4 ${selectedItems.length === 1 ? "text-white" : "text-slate-500"}`}
+                className={`text-lg font-semibold ml-4 ${
+                  selectedItems.length === 1 ? "text-white" : "text-slate-500"
+                }`}
               >
                 {isSaving ? "Saving..." : "Save to Phone"}
               </Text>
             </TouchableOpacity>
 
-            {/* NEW SHARE BUTTON */}
             <TouchableOpacity
-              className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId") ? "bg-white/5" : "opacity-50"}`}
+              className={`flex-row items-center p-4 mb-2 rounded-2xl ${
+                selectedItems.length === 1 && !items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId")
+                  ? "bg-white/5"
+                  : "opacity-50"
+              }`}
               onPress={handleDownloadAndShare}
               disabled={
                 selectedItems.length !== 1 ||
-                !!items
-                  .find((i) => i.id === selectedItems[0])
-                  ?.hasOwnProperty("parentId")
+                !!items.find((i) => i.id === selectedItems[0])?.hasOwnProperty("parentId")
               }
             >
               {isDownloading ? (
                 <ActivityIndicator size="small" color="#ffffff" />
               ) : (
-                <Share2
-                  size={24}
-                  color={selectedItems.length === 1 ? "#ffffff" : "#64748b"}
-                />
+                <Share2 size={24} color={selectedItems.length === 1 ? "#ffffff" : "#64748b"} />
               )}
               <Text
-                className={`text-lg font-semibold ml-4 ${selectedItems.length === 1 ? "text-white" : "text-slate-500"}`}
+                className={`text-lg font-semibold ml-4 ${
+                  selectedItems.length === 1 ? "text-white" : "text-slate-500"
+                }`}
               >
                 {isDownloading ? "Preparing File..." : "Share / Export"}
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
-              className={`flex-row items-center p-4 mb-2 rounded-2xl ${selectedItems.length === 1 ? "bg-white/5" : "opacity-50"}`}
+              className={`flex-row items-center p-4 mb-2 rounded-2xl ${
+                selectedItems.length === 1 ? "bg-white/5" : "opacity-50"
+              }`}
               onPress={openRenameModal}
               disabled={selectedItems.length !== 1}
             >
-              <Edit3
-                size={24}
-                color={selectedItems.length === 1 ? "#ffffff" : "#64748b"}
-              />
+              <Edit3 size={24} color={selectedItems.length === 1 ? "#ffffff" : "#64748b"} />
               <Text
-                className={`text-lg font-semibold ml-4 ${selectedItems.length === 1 ? "text-white" : "text-slate-500"}`}
+                className={`text-lg font-semibold ml-4 ${
+                  selectedItems.length === 1 ? "text-white" : "text-slate-500"
+                }`}
               >
                 Rename
               </Text>
@@ -768,9 +1008,7 @@ export default function FilesScreen() {
               onPress={openMoveModal}
             >
               <Move size={24} color="#ffffff" />
-              <Text className="text-lg font-semibold text-white ml-4">
-                Move to...
-              </Text>
+              <Text className="text-lg font-semibold text-white ml-4">Move to...</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -778,9 +1016,7 @@ export default function FilesScreen() {
               onPress={handleDelete}
             >
               <Trash2 size={24} color="#ef4444" />
-              <Text className="text-lg font-semibold text-red-500 ml-4">
-                Delete
-              </Text>
+              <Text className="text-lg font-semibold text-red-500 ml-4">Delete</Text>
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
@@ -795,9 +1031,7 @@ export default function FilesScreen() {
       >
         <View className="items-center justify-center flex-1 px-6 bg-black/60">
           <View className="w-full p-6 border bg-slate-900 rounded-3xl border-white/10">
-            <Text className="mb-4 text-xl font-bold text-white">
-              Rename Item
-            </Text>
+            <Text className="mb-4 text-xl font-bold text-white">Rename Item</Text>
             <TextInput
               className="p-4 mb-6 text-white border rounded-xl bg-white/5 border-white/10"
               value={renameInput}
@@ -839,15 +1073,10 @@ export default function FilesScreen() {
             className="h-3/4 p-6 bg-slate-900 border-t border-white/10 rounded-t-3xl"
             onStartShouldSetResponder={() => true}
           >
-            <Text className="text-xl font-bold text-white mb-6">
-              Move to...
-            </Text>
+            <Text className="text-xl font-bold text-white mb-6">Move to...</Text>
 
             <FlatList
-              data={[
-                { id: null, name: "Root Directory" },
-                ...allAvailableFolders,
-              ]}
+              data={[{ id: null, name: "Root Directory" }, ...allAvailableFolders]}
               keyExtractor={(item) => item.id || "root"}
               renderItem={({ item }) => (
                 <TouchableOpacity
@@ -870,6 +1099,7 @@ export default function FilesScreen() {
           </View>
         </TouchableOpacity>
       </Modal>
+
       {/* --- MODAL: MEDIA PREVIEW --- */}
       <Modal
         animationType="fade"
@@ -881,15 +1111,11 @@ export default function FilesScreen() {
         }}
       >
         <View className="flex-1 bg-black">
-          {/* Preview Header */}
           <SafeAreaView
             edges={["top"]}
             className="absolute z-10 flex-row items-center justify-between w-full p-4 bg-black/50"
           >
-            <Text
-              className="flex-1 text-lg font-bold text-white"
-              numberOfLines={1}
-            >
+            <Text className="flex-1 text-lg font-bold text-white" numberOfLines={1}>
               {previewItem?.name}
             </Text>
             <TouchableOpacity
@@ -903,7 +1129,6 @@ export default function FilesScreen() {
             </TouchableOpacity>
           </SafeAreaView>
 
-          {/* Preview Content */}
           <View className="items-center justify-center flex-1">
             {isPreviewLoading ? (
               <ActivityIndicator size="large" color="#3b82f6" />
@@ -926,8 +1151,7 @@ export default function FilesScreen() {
                       No Preview Available
                     </Text>
                     <Text className="text-slate-400 text-center">
-                      Previewing {previewItem?.mimeType} files directly in the
-                      app is not currently supported.
+                      Previewing {previewItem?.mimeType} files directly in the app is not currently supported.
                     </Text>
                   </View>
                 )}

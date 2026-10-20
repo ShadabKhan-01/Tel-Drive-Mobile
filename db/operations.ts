@@ -2,7 +2,9 @@
 import { desc, eq, inArray, isNull, like } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import * as Crypto from 'expo-crypto';
+import { File, Paths } from 'expo-file-system';
 import * as SQLite from 'expo-sqlite';
+import { deleteTelegramMessage } from '../lib/telegram';
 import { files, folders } from './schema';
 
 // Initialize the SQLite database connection
@@ -48,10 +50,27 @@ export const getFolderContents = async (folderId: string | null = null) => {
   return { folders: subFolders, files: folderFiles };
 };
 
-export const deleteFolder = async (folderId: string) => {
-  // Note: For a production app, you'd want a recursive deletion here to delete 
-  // all nested files and subfolders. For this MVP, we delete the specific folder.
-  await db.delete(folders).where(eq(folders.id, folderId));
+// Helper: Find all recursive descendant folder IDs to prevent circular loops
+export const getDescendantFolderIds = async (parentFolderIds: string[]): Promise<string[]> => {
+  if (parentFolderIds.length === 0) return [];
+  const all = await db.select().from(folders);
+  const descendants = new Set<string>();
+
+  const findChildren = (pIds: string[]) => {
+    const children = all.filter((f) => f.parentId && pIds.includes(f.parentId));
+    if (children.length === 0) return;
+    const nextPIds: string[] = [];
+    for (const child of children) {
+      if (!descendants.has(child.id)) {
+        descendants.add(child.id);
+        nextPIds.push(child.id);
+      }
+    }
+    if (nextPIds.length > 0) findChildren(nextPIds);
+  };
+
+  findChildren(parentFolderIds);
+  return Array.from(descendants);
 };
 
 // ==========================================
@@ -76,6 +95,7 @@ export const insertLocalFile = async (
     size,
     isSynced: false, // Explicitly false until Telegram responds
     telegramFileId: null,
+    telegramMessageId: null,
     localCacheUri: null,
     createdAt: now,
     updatedAt: now,
@@ -84,12 +104,22 @@ export const insertLocalFile = async (
   return newId;
 };
 
+// Roll back file creation if Telegram upload fails
+export const removeLocalFile = async (fileId: string) => {
+  await db.delete(files).where(eq(files.id, fileId));
+};
+
 // Call this after the fetch request to Telegram's Bot API succeeds
-export const markFileAsSynced = async (fileId: string, telegramFileId: string) => {
+export const markFileAsSynced = async (
+  fileId: string,
+  telegramFileId: string,
+  telegramMessageId?: number
+) => {
   await db
     .update(files)
     .set({
       telegramFileId,
+      telegramMessageId: telegramMessageId ?? null,
       isSynced: true,
       updatedAt: new Date(),
     })
@@ -108,7 +138,7 @@ export const updateLocalCacheUri = async (fileId: string, localUri: string) => {
 };
 
 export const deleteFile = async (fileId: string) => {
-  await db.delete(files).where(eq(files.id, fileId));
+  await deleteItems([], [fileId]);
 };
 
 // ==========================================
@@ -125,8 +155,44 @@ export const renameItem = async (id: string, newName: string, isFolder: boolean)
 };
 
 export const deleteItems = async (folderIds: string[], fileIds: string[]) => {
-  // Because we set ON DELETE CASCADE in the schema, deleting a folder 
-  // automatically deletes all files and subfolders inside it instantly!
+  // 1. Gather all files to be deleted (direct + inside cascaded folders)
+  const allFolderIdsToDelete = [...folderIds];
+  if (folderIds.length > 0) {
+    const childFolderIds = await getDescendantFolderIds(folderIds);
+    allFolderIdsToDelete.push(...childFolderIds);
+  }
+
+  // Find all affected files to clean up Telegram messages & local cache
+  const filesToDelete: any[] = [];
+  if (fileIds.length > 0) {
+    const directFiles = await db.select().from(files).where(inArray(files.id, fileIds));
+    filesToDelete.push(...directFiles);
+  }
+  if (allFolderIdsToDelete.length > 0) {
+    const nestedFiles = await db.select().from(files).where(inArray(files.folderId, allFolderIdsToDelete));
+    filesToDelete.push(...nestedFiles);
+  }
+
+  // Clean up Telegram messages and cached files
+  for (const f of filesToDelete) {
+    if (f.telegramMessageId) {
+      deleteTelegramMessage(f.telegramMessageId).catch(() => {});
+    }
+    if (f.localCacheUri) {
+      try {
+        const fileRef = new File(f.localCacheUri);
+        if (fileRef.exists) fileRef.delete();
+      } catch (_) {}
+    }
+    // Also clean up ID-based cached file in Paths.cache
+    try {
+      const safeName = f.name.replace(/ /g, '_');
+      const cachedFile = new File(Paths.cache, `${f.id}_${safeName}`);
+      if (cachedFile.exists) cachedFile.delete();
+    } catch (_) {}
+  }
+
+  // 2. Delete database records (Foreign key cascade handles children)
   if (folderIds.length > 0) {
     await db.delete(folders).where(inArray(folders.id, folderIds));
   }
@@ -151,12 +217,23 @@ export const getAllFolders = async () => {
 };
 
 export const searchVault = async (query: string) => {
-  const searchTerm = `%${query}%`; // The % symbols act as wildcards for partial matches
+  const searchTerm = `%${query}%`;
   
   const matchedFolders = await db.select().from(folders).where(like(folders.name, searchTerm)).orderBy(desc(folders.createdAt));
   const matchedFiles = await db.select().from(files).where(like(files.name, searchTerm)).orderBy(desc(files.createdAt));
   
   return { folders: matchedFolders, files: matchedFiles };
+};
+
+export const getVaultStats = async () => {
+  const allFiles = await db.select().from(files);
+  const allFolders = await db.select().from(folders);
+  const totalSizeBytes = allFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+  return {
+    totalFiles: allFiles.length,
+    totalFolders: allFolders.length,
+    totalSizeBytes,
+  };
 };
 
 export const initializeDatabase = async () => {
@@ -180,6 +257,7 @@ export const initializeDatabase = async () => {
         mime_type TEXT NOT NULL,
         size INTEGER NOT NULL,
         telegram_file_id TEXT,
+        telegram_message_id INTEGER,
         is_synced INTEGER DEFAULT 0 NOT NULL,
         local_cache_uri TEXT,
         created_at INTEGER NOT NULL,
@@ -187,6 +265,14 @@ export const initializeDatabase = async () => {
         FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE CASCADE
       );
     `);
+
+    // Defensive migration for existing installations
+    try {
+      await sqliteDb.execAsync(`ALTER TABLE files ADD COLUMN telegram_message_id INTEGER;`);
+    } catch (_) {
+      // Column already exists
+    }
+
     console.log("✅ Local SQLite Database Initialized!");
   } catch (error) {
     console.error("❌ Error initializing database:", error);
